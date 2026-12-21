@@ -120,7 +120,7 @@
   // 同一人多久內不重複跳出大字結果（使用者手還沒把信移開時避免一直彈）。
   const CONFIRM_COOLDOWN_MS = 5000;
   // 大字結果顯示多久後自動收回、換回「正在掃描」（換下一封信前這裡一定會清空）。
-  const HIT_DISPLAY_MS = 1500;
+  const HIT_DISPLAY_MS = 2000;
   // 大量連續掃描以速度優先；只有備援模式才拉高到較大的尺寸。
   const FAST_TARGET_WIDTH = 920;
   const PRECISE_TARGET_WIDTH = 1800;
@@ -144,6 +144,10 @@
     qualityTimer: null,
     scanId: 0,
     preciseAttemptId: -1,
+    hitUntil: 0,
+    lastHit: null,
+    soundEnabled: true,
+    audio: null,
     quality: { previous: null, stableFrames: 0, ready: false, brightness: 0, sharpness: 0 },
     torchOn: false,
   };
@@ -154,9 +158,32 @@
     $('#progressBar').style.width = `${Math.round((progress || 0) * 100)}%`;
   }
 
+  function prepareSound() {
+    try {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (Audio && !cam.audio) cam.audio = new Audio();
+      if (cam.audio && cam.audio.state === 'suspended') cam.audio.resume().catch(() => {});
+    } catch (_) { /* 聲音不可用時掃描仍正常 */ }
+  }
+
+  function playSuccessSound() {
+    if (!cam.soundEnabled || !cam.audio || cam.audio.state !== 'running') return;
+    try {
+      const oscillator = cam.audio.createOscillator();
+      const gain = cam.audio.createGain();
+      oscillator.frequency.value = 880;
+      gain.gain.setValueAtTime(0.06, cam.audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, cam.audio.currentTime + 0.12);
+      oscillator.connect(gain); gain.connect(cam.audio.destination);
+      oscillator.start(); oscillator.stop(cam.audio.currentTime + 0.12);
+    } catch (_) { /* 聲音不可用時掃描仍正常 */ }
+  }
+
   /** 待機／掃描中：畫面上方一個小提示，不擋住掃描框。 */
   function showLiveScanning(message = '正在掃描：把整個地址欄放進框內') {
     const live = $('#liveMatch');
+    if (cam.lastHit && Date.now() < cam.hitUntil) return;
+    cam.lastHit = null;
     live.classList.remove('is-hit');
     live.classList.add('is-scanning');
     live.innerHTML = `<span class="dot" aria-hidden="true"></span>${escapeHtml(message)}`;
@@ -164,12 +191,16 @@
   }
 
   /** 辨識成功：相機畫面上直接跳出大字姓名＋工地，不用捲動、不用按任何按鈕。 */
-  function showLiveHit(person) {
+  function showLiveHit(person, candidates, approximate) {
     const live = $('#liveMatch');
     live.classList.remove('is-scanning');
     live.classList.add('is-hit');
-    live.innerHTML =
-      `<strong>${escapeHtml(person.name)}</strong><span>${escapeHtml(person.unit)}</span>`;
+    const units = [...new Set(candidates.map((p) => p.unit))];
+    const warning = units.length > 1 ? '同名，請確認工地' : (approximate ? '近似姓名，請確認' : '');
+    cam.lastHit = { name: person.name, units, warning };
+    cam.hitUntil = Date.now() + HIT_DISPLAY_MS;
+    live.innerHTML = `<strong>${escapeHtml(person.name)}</strong><span>${units.map(escapeHtml).join('／')}</span>` +
+      (warning ? `<span>${escapeHtml(warning)}</span>` : '');
     live.hidden = false;
     clearTimeout(cam.liveTimer);
     cam.liveTimer = setTimeout(() => { if (cam.scanning) showLiveScanning(); }, HIT_DISPLAY_MS);
@@ -182,9 +213,12 @@
     cam.recentFrames = [];
     cam.confirmed.clear();
     cam.quality.stableFrames = 0;
-    clearTimeout(cam.liveTimer);
     $('#cameraResults').innerHTML = '';
-    showLiveScanning(message);
+    if (cam.lastHit && Date.now() < cam.hitUntil) {
+      const h = cam.lastHit;
+      $('#liveMatch').innerHTML = `<span>上一筆，正在讀取下一封</span><strong>${escapeHtml(h.name)}</strong>` +
+        `<span>${h.units.map(escapeHtml).join('／')}</span>` + (h.warning ? `<span>${escapeHtml(h.warning)}</span>` : '');
+    } else showLiveScanning(message);
     setOcrStatus(message, 0);
   }
 
@@ -242,6 +276,7 @@
   }
 
   async function startCamera() {
+    prepareSound();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       toast('這個瀏覽器不支援相機，請改用「相簿／單張拍照」');
       return;
@@ -296,6 +331,8 @@
     cam.recentFrames = [];
     cam.confirmed.clear();
     cam.acceptedCount = 0;
+    cam.lastHit = null;
+    cam.hitUntil = 0;
     cam.scanId += 1;
     cam.preciseAttemptId = -1;
     cam.quality = { previous: null, stableFrames: 0, ready: false, brightness: 0, sharpness: 0 };
@@ -378,7 +415,8 @@
   async function scanOnce(manual) {
     const video = $('#video');
     if (cam.busy || !video.videoWidth) return;
-    if (!manual && !cam.quality.ready) return;
+    // 不因輕微晃動一直等待；曝光明顯不足時仍提示調整。
+    if (!manual && (!cam.quality.previous || cam.quality.brightness < MIN_BRIGHTNESS || cam.quality.brightness > MAX_BRIGHTNESS)) return;
     cam.busy = true;
     const capturedScanId = cam.scanId;
     try {
@@ -483,7 +521,9 @@
     cam.acceptedCount += 1;
     cam.recentFrames = [];   // 這封信已經確認，投票視窗歸零，準備讀下一封
 
-    showLiveHit(top.match.person);
+    const candidates = directory.people.filter((p) => p.name === top.match.person.name);
+    showLiveHit(top.match.person, candidates.length ? candidates : [top.match.person], top.best < 0.98);
+    playSuccessSound();
     pushRecent(top.match.person.name);
     if (navigator.vibrate) navigator.vibrate([40, 35, 40]);
   }
@@ -559,6 +599,12 @@
     $('#stopCamBtn').addEventListener('click', stopCamera);
     $('#shotBtn').addEventListener('click', manualShot);
     $('#nextEnvelopeBtn').addEventListener('click', () => beginNextEnvelope());
+    $('#soundBtn').addEventListener('click', () => {
+      cam.soundEnabled = !cam.soundEnabled;
+      if (cam.soundEnabled) prepareSound();
+      $('#soundBtn').textContent = cam.soundEnabled ? '🔊 提示音開' : '🔇 提示音關';
+      $('#soundBtn').setAttribute('aria-pressed', String(cam.soundEnabled));
+    });
     $('#photoInput').addEventListener('change', (e) => handlePhotoFile(e.target.files[0]));
 
     $('#torchBtn').addEventListener('click', async () => {
